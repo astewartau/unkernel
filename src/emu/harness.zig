@@ -440,6 +440,25 @@ pub const Machine = struct {
             m.print(" {d}:{d}.{d}", .{ best, bv * 100 / @max(total, 1), (bv * 1000 / @max(total, 1)) % 10 });
         }
         m.print("\n", .{});
+        // JIT counters (layout of kwemu.Stats with -Dkwemu-stats).
+        const jit_insns = st[11 + 192];
+        const handbacks = st[11 + 192 + 1];
+        m.print("[kwemu-jit] interpreted_ops={d} jit_insns={d} handbacks={d}\n", .{ total, jit_insns, handbacks });
+        const gw = st[11 + 192 + 2 + 192 + 40 + 64 ..][0 .. 3 * 256];
+        var gdone: [256]bool = @splat(false);
+        m.print("[kwemu-gen] word&0xfffffc00:execs/fromjit", .{});
+        for (0..16) |_| {
+            var best: usize = 0;
+            var bv: u64 = 0;
+            for (0..256) |i| if (!gdone[i] and gw[3 * i + 1] > bv) {
+                bv = gw[3 * i + 1];
+                best = i;
+            };
+            if (bv == 0) break;
+            gdone[best] = true;
+            m.print(" {x:0>8}:{d}/{d}", .{ @as(u32, @truncate(gw[3 * best])), gw[3 * best + 1], gw[3 * best + 2] });
+        }
+        m.print("\n", .{});
     }
 
     fn die(m: *Machine, sig: u8, comptime fmt: []const u8, args: anytype) void {
