@@ -415,6 +415,16 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
             e.op(W.i32_shr_u);
             e.k32(1);
             e.op(W.i32_and);
+            // FZ matters only with a denormal operand (flushed, IDC).
+            cm.get(e, vlo(f.n));
+            notDenormTop(e, dbl);
+            if (!f.zero) {
+                cm.get(e, vlo(f.m));
+                notDenormTop(e, dbl);
+                e.op(W.i32_and);
+            }
+            e.op(W.i32_eqz);
+            e.op(W.i32_and);
             e.op(W.i32_or);
             e.open(W.@"if", W.void_t);
             e.handBack(at.k, at.pc);
@@ -499,7 +509,10 @@ pub fn emit(e: *Emit, f: Fast, at: At) void {
 // the integer's significant bits or the single's round trip to double.
 
 const fpsr_off = fpcr_off + 4;
-const fpcr_fast_mask: i32 = @bitCast(c.FPCR_FZ | (3 << c.FPCR_RMODE_SHIFT));
+// FZ is not in the mask: with FPCR.FZ set the fast paths also need every
+// operand to be a non-denormal (fzOk), and then FZ changes nothing (results
+// are already checked to be normal numbers or exact zeros).
+const fpcr_fast_mask: i32 = @bitCast(@as(u32, 3 << c.FPCR_RMODE_SHIFT));
 
 const Fo = struct {
     const f32_abs = 0x8b;
@@ -715,6 +728,51 @@ fn fzClear(e: *Emit) void {
     e.op(W.i32_eqz);
 }
 
+/// Push the i32 "the raw bits in local l are not a denormal" (zero, normal,
+/// infinity or NaN): shifted up so the exponent is the top bits, minus 1
+/// (zero wraps to the top), at least 2^top - 1 (unsigned).
+fn notDenorm(e: *Emit, l: u32, dbl: bool) void {
+    e.get(l);
+    notDenormTop(e, dbl);
+}
+fn notDenormTop(e: *Emit, dbl: bool) void {
+    const top: u6 = if (dbl) 53 else 56;
+    e.k64(if (dbl) 1 else 33);
+    e.op(W.i64_shl);
+    e.k64(1);
+    e.op(W.i64_sub);
+    e.k64((@as(u64, 1) << top) - 1);
+    e.op(W.i64_ge_u);
+}
+
+/// Push the i32 "FPCR.FZ is clear, or no operand in `ls` is a denormal":
+/// with no denormal operand, FZ flushes nothing (inputs) and the fast paths
+/// only take results that are normal numbers or exact zeros (outputs), so
+/// the result and flags are those of FZ = 0. One branch on FZ, so FZ = 0
+/// code runs no operand checks.
+fn fzOk(e: *Emit, ls: []const u32, dbl: bool) void {
+    fzClear(e);
+    e.open(W.@"if", W.i32_t);
+    e.k32(1);
+    e.op(W.@"else");
+    if (ls.len == 0) e.k32(1);
+    for (ls, 0..) |l, i| {
+        notDenorm(e, l, dbl);
+        if (i > 0) e.op(W.i32_and);
+    }
+    e.close();
+}
+
+/// fzOk for fpFast's kinds: the FP operands it reads (an integer source
+/// cannot be a denormal).
+fn fzOkFor(e: *Emit, f: Fast, dbl: bool, ln: u32, lm: u32) void {
+    switch (f.kind) {
+        .farith, .fminmax => fzOk(e, &.{ ln, lm }, dbl),
+        .fsqrt, .fcvt => fzOk(e, &.{ln}, dbl),
+        else => e.k32(1),
+    }
+}
+
 /// Push the i32 "the i64 mag (an integer magnitude, as the u64 in local l)
 /// has more than `p` significant bits" (a conversion to a format of
 /// precision p is inexact).
@@ -789,7 +847,7 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
         pushF(e, lm, dbl);
         fop(e, dbl, if (f.op & 1 != 0) Fo.f64_min else Fo.f64_max, if (f.op & 1 != 0) Fo.f32_min else Fo.f32_max);
         popF(e, t0, dbl);
-        fzClear(e);
+        fzOk(e, &.{ ln, lm }, dbl);
         pushF(e, t0, dbl);
         pushF(e, t0, dbl);
         e.op(if (dbl) W.f64_eq else W.f32_eq);
@@ -991,6 +1049,8 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
     // so the result is all there is to write. t7 keeps FPCR and FPSR.
     if (f.kind == .fcvt and !dbl) fpcrFast(e) else fastIxc(e, t7);
     e.op(W.i32_and);
+    fzOkFor(e, f, dbl, ln, lm);
+    e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(t0);
     cm.setScalar(e, vlo(f.d));
@@ -1034,6 +1094,8 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
             e.op(if (dbl) W.f64_eq else W.f32_eq);
             e.op(W.i32_and);
             fastFrom(e, t7);
+            e.op(W.i32_and);
+            fzOkFor(e, f, dbl, ln, lm);
             e.op(W.i32_and);
             e.open(W.@"if", W.void_t);
             // inexact = err != 0
@@ -1081,6 +1143,8 @@ fn fpFast(e: *Emit, f: Fast, at: At) void {
             e.op(W.i32_or);
             fastFrom(e, t7);
             e.op(W.i32_and);
+            fzOkFor(e, f, dbl, ln, lm);
+            e.op(W.i32_and);
             e.open(W.@"if", W.void_t);
             pushSD(e, t0);
             pushF(e, ln, true);
@@ -1110,6 +1174,8 @@ fn coldExactOrZero(e: *Emit, f: Fast, at: At, dbl: bool, ln: u32, lm: u32) void 
     if (!dbl) {
         inRange(e, t0, false);
         fastFrom(e, t7);
+        e.op(W.i32_and);
+        fzOkFor(e, f, dbl, ln, lm);
         e.op(W.i32_and);
         e.open(W.@"if", W.void_t);
         if (f.kind == .fsqrt) {
@@ -1144,6 +1210,8 @@ fn coldExactOrZero(e: *Emit, f: Fast, at: At, dbl: bool, ln: u32, lm: u32) void 
         e.op(W.i32_and);
     }
     fastFrom(e, t7);
+    e.op(W.i32_and);
+    fzOkFor(e, f, dbl, ln, lm);
     e.op(W.i32_and);
     e.open(W.@"if", W.void_t);
     e.get(t0);
@@ -1207,7 +1275,7 @@ fn cvtz(e: *Emit, f: Fast, at: At) void {
     // saturated: NaN 0, negative min, positive max
     const smin: u64 = if (f.op == 1) 0 else @as(u64, 1) << width;
     const smax: u64 = if (f.op == 1) umax else (@as(u64, 1) << width) - 1;
-    fzClear(e);
+    fzOk(e, &.{ln}, f.h == 1);
     e.open(W.@"if", W.void_t);
     pushF(e, t2, true);
     e.kf(lo);
