@@ -444,6 +444,12 @@ pub const Machine = struct {
         const jit_insns = st[11 + 192];
         const handbacks = st[11 + 192 + 1];
         m.print("[kwemu-jit] interpreted_ops={d} jit_insns={d} handbacks={d}\n", .{ total, jit_insns, handbacks });
+        const ax = st[11 + 192 + 2 + 192 ..][0..40];
+        m.print("[kwemu-ax] never={d} countdown={d} tail_static={d} tail_dyn={d} hb_static={d} hb_dyn={d} hb_class={any} gen_class={any}\n", .{ ax[0], ax[1], ax[2], ax[3], ax[4], ax[5], ax[19..29].*, ax[29..39].* });
+        const hb = st[11 + 192 + 2 ..][0..192];
+        m.print("[kwemu-hb]", .{});
+        for (hb, 0..) |v, i| if (v > 1000) m.print(" {d}:{d}", .{ i, v });
+        m.print("\n", .{});
         const gw = st[11 + 192 + 2 + 192 + 40 + 64 ..][0 .. 3 * 256];
         var gdone: [256]bool = @splat(false);
         m.print("[kwemu-gen] word&0xfffffc00:execs/fromjit", .{});
